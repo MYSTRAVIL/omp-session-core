@@ -142,6 +142,19 @@ test("a tool approval waits on the user until it is resolved", async () => {
   expect(core.state()?.waitingOn).toBeUndefined();
 });
 
+test("approvals that share a tool call id close one by one by their approvalId (omp 19.4.3+)", async () => {
+  const { session, core } = await started();
+  await session.emit("agent_start");
+  const call = { sessionId: "s1", toolCallId: "call_0", toolName: "bash" };
+  await session.emit("tool_approval_requested", { ...call, approvalId: "a1" });
+  await session.emit("tool_approval_requested", { ...call, approvalId: "a2" });
+  await session.emit("tool_approval_resolved", { ...call, approvalId: "a1", approved: true, by: "extension" });
+  expect(core.state()?.waitingOn).toBe("approval");
+  await session.emit("tool_approval_resolved", { ...call, approvalId: "a2", approved: false, by: "local" });
+
+  expect(core.state()?.waitingOn).toBeUndefined();
+});
+
 test("an approval outranks a plan review, which outranks an ask, whichever opened first", async () => {
   const { session, core } = await started();
   await session.emit("agent_start");

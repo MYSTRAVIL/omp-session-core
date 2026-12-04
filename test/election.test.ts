@@ -1,6 +1,7 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, jest, test } from "bun:test";
 import { buildCopy, type Core, removeCopies } from "./copies";
 import { FakeSession, FakeTerminal, MAIN_AGENT } from "./fake-omp";
+import { type CapturedStdin, captureStdin } from "./stdin";
 import { type CapturedStdout, captureStdout } from "./stdout";
 
 const FOCUS_ON = "\x1b[?1004h";
@@ -19,13 +20,18 @@ beforeAll(async () => {
 afterAll(removeCopies);
 
 let stdout: CapturedStdout;
+let stdin: CapturedStdin;
 beforeEach(() => {
   stdout = captureStdout();
+  stdin = captureStdin();
 });
-afterEach(() => stdout.restore());
+afterEach(() => {
+  stdin.restore();
+  stdout.restore();
+});
 
 function mainSession(id = "s1"): FakeSession & { terminal: FakeTerminal } {
-  const terminal = new FakeTerminal();
+  const terminal = new FakeTerminal({ stdin });
   return Object.assign(new FakeSession({ id, hasUI: true, agent: MAIN_AGENT, terminal }), { terminal });
 }
 

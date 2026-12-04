@@ -1,6 +1,24 @@
 # Changelog
 
-## Unreleased
+## 0.1.4
+
+- Terminal focus works again on omp 19.2+. omp's input decoder turns focus reports into events of
+  its own and hands `ctx.ui.onTerminalInput` keys and pastes only, so `terminal-focus` only ever
+  said `focused: true`, after a typed key. The provider now reads the reports from
+  `process.stdin`'s `data` events, where omp reads them too, and asks the terminal for focus
+  reports only while it listens there. On omp before 19.2 it still takes the reports out of omp's
+  input.
+- On Linux and macOS, omp 19.4.3+ points fd 1 at its log while its TUI owns the terminal, so the
+  provider's DECSET 1004 went to the log and the terminal never sent focus reports. While fd 1 is
+  not a terminal, the provider now writes focus reporting on and off to `/dev/tty`. Windows keeps
+  writing `process.stdout`.
+- New `terminal.launcherPpid` (number, optional) in `session-state`. On Windows, omp 19.4.2+ runs an
+  interactive omp started from a terminal as the child of a launcher omp that relays `/restart`, so
+  `terminal.ppid` is the launcher, not the shell. `launcherPpid` is the launcher's parent, the
+  process that started omp. It is absent when omp runs without a launcher and on other platforms.
+- Open approvals are told apart by omp 19.4.3's `approvalId`, falling back to `toolCallId` on older
+  omp. A tool call id can repeat across agent loops that share one runner, and one resolution then
+  closed both waits.
 
 ## 0.1.3
 

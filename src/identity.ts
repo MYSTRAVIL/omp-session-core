@@ -1,5 +1,6 @@
 import { dirname, resolve } from "node:path";
 import { isRecord } from "./guards.js";
+import { launcherPpid } from "./launcher.js";
 import type { OmpContext } from "./omp.js";
 import type { AgentIdentity, TerminalIdentity } from "./protocol.js";
 
@@ -45,6 +46,8 @@ export function hasTerminal(ctx: OmpContext): boolean {
 export function terminalIdentity(): TerminalIdentity {
   const env = process.env;
   const terminal: TerminalIdentity = { pid: process.pid, ppid: process.ppid };
+  const launcher = launcherPpid();
+  if (launcher !== undefined) terminal.launcherPpid = launcher;
   if (env.WT_SESSION) terminal.wtSession = env.WT_SESSION;
   if (env.TERM_PROGRAM) terminal.termProgram = env.TERM_PROGRAM;
   if (env.OMP_VSCODE_TERMINAL) terminal.vscodeTerminal = env.OMP_VSCODE_TERMINAL;

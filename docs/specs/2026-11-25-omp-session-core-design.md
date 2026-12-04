@@ -37,9 +37,15 @@ Out of scope for v1: tool activity, todos and subagent views. The apps want diff
    replace the session in a running process (`session_switch`, `session_clear`, `session_branch`).
 2. **Lifecycle:** busy or idle, and what the session waits on the user for (ask, approval, plan
    review).
-3. **Terminal:** focus reporting (writes DECSET 1004, strips `ESC[I` / `ESC[O` from the input,
-   applies the first-key rule while the state is unknown, waits 100 ms for a state to settle), and
-   terminal identity (pid, `WT_SESSION`, `TERM_PROGRAM`, `OMP_VSCODE_TERMINAL`).
+3. **Terminal:** focus reporting (writes DECSET 1004, reads `ESC[I` / `ESC[O` from stdin's `data`
+   events, strips them from omp's extension input on omp before 19.2, applies the first-key rule
+   while the state is unknown, waits 100 ms for a state to settle), and terminal identity (pid,
+   `WT_SESSION`, `TERM_PROGRAM`, `OMP_VSCODE_TERMINAL`). omp 19.2+ hands `ctx.ui.onTerminalInput`
+   keys and pastes only: its input decoder turns focus reports into events no extension gets. Every
+   omp reads the terminal through `process.stdin`'s `data` events, which reach the core's listener
+   too. The core listens there only while something already reads stdin, and asks for focus reports
+   only while it listens. On Linux and macOS omp 19.4.3+ points fd 1 at its log while its TUI owns
+   the terminal, so while fd 1 is not a terminal the core writes DECSET 1004 to `/dev/tty`.
 4. **Desk idle time:** milliseconds since the machine's last keyboard or mouse input (`bun:ffi`
    `GetLastInputInfo` on Windows, `null` elsewhere until a probe exists).
 
@@ -119,7 +125,7 @@ frozen, so one app cannot change what another reads.
   ```ts
   { v: 1, sessionId, sessionFile?, cwd, agent?: { kind, id, name, depth, parentId? }, subagent,
     movedFrom?, status: 'busy' | 'idle', waitingOn?: 'ask' | 'approval' | 'plan-review',
-    terminal?: { pid, ppid, wtSession?, termProgram?, vscodeTerminal? }, at }
+    terminal?: { pid, ppid, launcherPpid?, wtSession?, termProgram?, vscodeTerminal? }, at }
   ```
 
   `sessionFile` is absent for a session omp does not persist. `agent` is omp's `ctx.agent` (18.3.2+).
@@ -128,7 +134,11 @@ frozen, so one app cannot change what another reads.
   subagent. Only such a session's provider takes terminal input and writes DECSET 1004: a subagent's
   shutdown must not turn focus reporting off under the main session. The design's `parentSessionId`
   is left out: omp gives a subagent its parent's session file and agent id, not the parent session
-  id, and no consumer reads it today.
+  id, and no consumer reads it today. `terminal.launcherPpid` (after 0.1.3) is set on Windows when omp
+  runs as the child of its restart launcher (omp 19.4.2+ does so for an interactive omp started
+  from a terminal): `ppid` is then the launcher, and `launcherPpid` is the launcher's parent, what
+  started omp. The core tells the launcher by the IPC channel omp's supervised child holds, and
+  reads the launcher's parent with `NtQueryInformationProcess` once per process.
 - `desk-idle` is a pull, not an event: `idleMs(): number | null`, read through the provider.
 
 Versioning:
@@ -148,10 +158,10 @@ Versioning:
 | Busy | `agent_start`, `turn_start`. |
 | Idle | `agent_end`, unless `willContinue` without `awaitingAsyncWork`. A background-job wait is idle: the session takes input. |
 | Ask | `tool_call` with `toolName === 'ask'` until its `tool_result`. |
-| Approval | `tool_approval_requested` until `tool_approval_resolved`, by `toolCallId`. |
+| Approval | `tool_approval_requested` until `tool_approval_resolved`, by `approvalId` (omp 19.4.3+), else `toolCallId`. An approval an extension answers (`ctx.resolveToolApproval`, 19.4.3+) closes the same way. |
 | Plan review | `plan_review_requested` until `plan_review_resolved`, by `reviewId`. omp emits the close after the overlay shuts, so the close re-reads `ctx.isIdle()`: an approved plan that already runs is busy. |
 | Waiting on | The highest-ranked open wait: approval, then plan review, then ask (0.1.1+; 0.1.0 reported the newest). `agent_end` closes asks and approvals; a plan review outlasts the turn. |
-| Shutdown | `session_shutdown` turns focus reporting off and removes the input listener. A process exit hook also turns it off. |
+| Shutdown | `session_shutdown` turns focus reporting off and removes the input listeners. A process exit hook also turns it off. |
 
 Every handler is guarded: nothing the core does throws into omp, and each handler returns
 `undefined`, so it never blocks or rewrites a tool call.

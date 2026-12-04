@@ -5,6 +5,7 @@ import type {
   OmpSessionHeader,
   OmpSessionManager,
 } from "../src/omp";
+import type { CapturedStdin } from "./stdin";
 
 type Handler = (event: unknown, ctx: OmpContext) => unknown;
 type InputListener = (data: string) => OmpInputResult;
@@ -41,13 +42,32 @@ export class FakeEventBus {
   }
 }
 
-/** omp's TUI input: extension listeners see each chunk of raw input first, in order. */
+export interface TerminalInit {
+  /** The captured stdin each raw chunk reaches first, as every omp reads the terminal through it. */
+  stdin?: CapturedStdin;
+  /**
+   * omp 19.2+: its input decoder turns focus reports into events of its own, so extension input
+   * listeners get keys and pastes only. Before 19.2 they get the raw input.
+   */
+  keysOnly?: boolean;
+}
+
+/** omp's TUI input: stdin's `data` listeners see each raw chunk, then extension listeners see it in order. */
 export class FakeTerminal {
   readonly listeners = new Set<InputListener>();
+  readonly #stdin: CapturedStdin | undefined;
+  readonly #keysOnly: boolean;
 
-  /** Raw input from the terminal; returns what reaches omp's editor, or `undefined` when a listener consumed it. */
+  constructor({ stdin, keysOnly = false }: TerminalInit = {}) {
+    this.#stdin = stdin;
+    this.#keysOnly = keysOnly;
+  }
+
+  /** Raw input from the terminal; returns what reaches omp's editor, or `undefined` when nothing does. */
   type(data: string): string | undefined {
-    let current = data;
+    this.#stdin?.send(data);
+    let current = this.#keysOnly ? data.replaceAll("\x1b[I", "").replaceAll("\x1b[O", "") : data;
+    if (current.length === 0) return undefined;
     for (const listener of this.listeners) {
       const result = listener(current);
       if (result?.consume) return undefined;

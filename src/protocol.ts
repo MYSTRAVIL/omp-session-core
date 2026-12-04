@@ -31,6 +31,13 @@ export interface AgentIdentity {
 export interface TerminalIdentity {
   pid: number;
   ppid: number;
+  /**
+   * The parent of omp's restart launcher. On Windows, omp 19.4.2+ runs an
+   * interactive omp started from a terminal as the child of a launcher omp
+   * that relays `/restart`: then `ppid` is the launcher, and this is what
+   * started omp, for example the shell. Absent when omp runs without one.
+   */
+  launcherPpid?: number;
   /** `WT_SESSION`: the Windows Terminal tab. */
   wtSession?: string;
   /** `TERM_PROGRAM`, e.g. `vscode`. */

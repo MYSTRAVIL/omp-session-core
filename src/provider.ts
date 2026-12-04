@@ -8,6 +8,7 @@ import {
   type TerminalFocusV1,
   type WaitingOn,
 } from "./protocol.js";
+import { onTerminalData, writeTerminal } from "./terminal.js";
 import { FOCUS_REPORTING_OFF, FOCUS_REPORTING_ON, TerminalFocus } from "./terminal-focus.js";
 
 /** The fields of a session state that only change when omp runs another session. */
@@ -28,14 +29,6 @@ const WAIT_RANK: readonly WaitingOn[] = ["approval", "plan-review", "ask"];
 /** Whether this copy ever turned focus reporting on; the exit hook turns it off. */
 let focusReportingUsed = false;
 let exitHookInstalled = false;
-
-function writeTerminal(data: string): void {
-  try {
-    process.stdout.write(data);
-  } catch {
-    // A closed terminal reports nothing either way.
-  }
-}
 
 function deepFreeze<T extends object>(value: T): T {
   for (const field of Object.values(value)) {
@@ -68,7 +61,12 @@ export class Provider {
       // A timer callback must not throw into omp's process.
     }
   });
+  /** Stops omp's extension input listener and the raw `stdin` listener. */
   #unlisten: (() => void) | undefined;
+  #unlistenData: (() => void) | undefined;
+  /** True while this provider takes the session's terminal input and publishes its focus. */
+  #listening = false;
+  /** True while this provider has the terminal's focus reporting on. */
   #reporting = false;
   /** Session managers whose move notices this provider follows, and how to stop following them. */
   #noticed = new WeakSet<object>();
@@ -116,8 +114,8 @@ export class Provider {
       },
     ],
     ["tool_result", (event) => this.#close(`ask:${String(event.toolCallId)}`)],
-    ["tool_approval_requested", (event) => this.#open(`approval:${String(event.toolCallId)}`, "approval")],
-    ["tool_approval_resolved", (event) => this.#close(`approval:${String(event.toolCallId)}`)],
+    ["tool_approval_requested", (event) => this.#open(approvalKey(event), "approval")],
+    ["tool_approval_resolved", (event) => this.#close(approvalKey(event))],
     ["plan_review_requested", (event) => this.#open(`plan:${String(event.reviewId)}`, "plan-review")],
     [
       "plan_review_resolved",
@@ -253,39 +251,55 @@ export class Provider {
   }
 
   /**
-   * Ask the terminal for focus reports and take them out of omp's input, when
-   * the session has the terminal: a UI in a TTY, and not a subagent, whose
-   * shutdown would otherwise turn the reports off under the main session.
+   * Take the terminal's input and ask it for focus reports, when the session
+   * has the terminal: a UI in a TTY, and not a subagent, whose shutdown would
+   * otherwise turn the reports off under the main session.
    */
   #listen(ctx: OmpContext): void {
-    this.#unlisten?.();
-    this.#unlisten = undefined;
+    this.#stopListening();
     const onTerminalInput = ctx.ui?.onTerminalInput;
     if (!this.#identity?.terminal || typeof onTerminalInput !== "function") return;
-    this.#unlisten = onTerminalInput.call(ctx.ui, (data: string) => {
+    const input = (data: string) => {
       try {
         return this.#focus.input(data);
       } catch {
         return undefined;
       }
-    });
-    if (!exitHookInstalled) {
-      exitHookInstalled = true;
-      // Left on, the shell would get the reports as stray input.
-      process.once("exit", () => {
-        if (focusReportingUsed) writeTerminal(FOCUS_REPORTING_OFF);
-      });
+    };
+    // omp before 19.2 hands this listener raw input, focus reports included,
+    // and would read a report as keys, so the focus takes them out. omp 19.2+
+    // hands it keys and pastes only.
+    this.#unlisten = onTerminalInput.call(ctx.ui, input);
+    // Every omp reads the reports from stdin, where the core sees them too.
+    this.#unlistenData = onTerminalData(input);
+    this.#listening = true;
+    // With nothing reading stdin, no report could reach the core: the terminal's mode stays as it is.
+    if (this.#unlistenData) {
+      if (!exitHookInstalled) {
+        exitHookInstalled = true;
+        // Left on, the shell would get the reports as stray input.
+        process.once("exit", () => {
+          if (focusReportingUsed) writeTerminal(FOCUS_REPORTING_OFF);
+        });
+      }
+      focusReportingUsed = true;
+      this.#reporting = true;
+      writeTerminal(FOCUS_REPORTING_ON);
     }
-    focusReportingUsed = true;
-    this.#reporting = true;
-    writeTerminal(FOCUS_REPORTING_ON);
     // The new session starts with the focus the terminal already has.
     this.#republishFocus();
   }
 
-  #stopTerminal(): void {
+  #stopListening(): void {
     this.#unlisten?.();
     this.#unlisten = undefined;
+    this.#unlistenData?.();
+    this.#unlistenData = undefined;
+    this.#listening = false;
+  }
+
+  #stopTerminal(): void {
+    this.#stopListening();
     this.#focus.stop();
     if (!this.#reporting) return;
     this.#reporting = false;
@@ -298,7 +312,7 @@ export class Provider {
   }
 
   #publishFocus(focused: boolean): void {
-    if (!this.#identity || !this.#reporting) return;
+    if (!this.#identity || !this.#listening) return;
     const focus: TerminalFocusV1 = { v: 1, sessionId: this.#identity.sessionId, focused, at: Date.now() };
     this.#emit(TERMINAL_FOCUS_CHANNEL, focus);
   }
@@ -322,4 +336,13 @@ function readIdentity(ctx: OmpContext, movedFrom: string | undefined): Identity 
   if (movedFrom) identity.movedFrom = movedFrom;
   if (!identity.subagent && hasTerminal(ctx)) identity.terminal = terminalIdentity();
   return identity;
+}
+
+/**
+ * omp 19.4.3+ gives each approval an `approvalId`, unique within the runner; a
+ * `toolCallId` can repeat across agent loops that share it. Older omp has only
+ * the `toolCallId`.
+ */
+function approvalKey(event: OmpEvent): string {
+  return `approval:${String(event.approvalId ?? event.toolCallId)}`;
 }
