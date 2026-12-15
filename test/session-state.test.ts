@@ -233,6 +233,25 @@ test("a move outside any turn is followed as soon as omp notices it", async () =
   expect(core.state()).toMatchObject({ sessionId: "s1-moved", movedFrom: "s1", status: "idle" });
 });
 
+test("a move to another directory under the same id is followed as soon as omp moves it", async () => {
+  const { session, core } = await started();
+  await session.emit("tool_call", { toolName: "ask", toolCallId: "c1", input: {} });
+  // `/move`, or `omp mv` of the live session (omp 19.5.0+), tells only the location listeners.
+  session.moveDirectory("/moved");
+
+  expect(core.state()).toMatchObject({ sessionId: "s1", cwd: "/moved", sessionFile: "/moved/.sessions/s1.jsonl", waitingOn: "ask" });
+  expect(core.state()?.movedFrom).toBeUndefined();
+});
+
+test("on omp without location notices, a move to another directory shows at the next event", async () => {
+  const { session, core } = await started();
+  session.cwd = "/moved";
+  session.file = "/moved/.sessions/s1.jsonl";
+  await session.emit("message_start", { message: {} });
+
+  expect(core.state()).toMatchObject({ sessionId: "s1", cwd: "/moved", sessionFile: "/moved/.sessions/s1.jsonl" });
+});
+
 test("after a switch, a move outside any turn is still followed", async () => {
   const session = new FakeSession({ id: "s1", hasUI: true, agent: MAIN_AGENT });
   const core = session.load(startSessionCore);
@@ -241,6 +260,16 @@ test("after a switch, a move outside any turn is still followed", async () => {
   session.moveWithNotice("s2-moved", { continuationOf: "s2" });
 
   expect(core.state()).toMatchObject({ sessionId: "s2-moved", movedFrom: "s2" });
+});
+
+test("after a switch, a move to another directory is still followed", async () => {
+  const session = new FakeSession({ id: "s1", hasUI: true, agent: MAIN_AGENT });
+  const core = session.load(startSessionCore);
+  await session.start();
+  await session.switchTo("s2", "resume");
+  session.moveDirectory("/moved");
+
+  expect(core.state()).toMatchObject({ sessionId: "s2", cwd: "/moved", sessionFile: "/moved/.sessions/s2.jsonl" });
 });
 
 test("on omp without move notices, an app's before_agent_start handler sees a move made between turns", async () => {

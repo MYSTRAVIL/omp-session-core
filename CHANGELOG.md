@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.5
+
+- Terminal focus works on Windows with omp 19.4.6+. That omp reads the console on a native thread
+  instead of `process.stdin`, so no focus report reached the core, and `terminal-focus` only ever
+  said `focused: true`, after a typed key. The provider now takes the `focus` events omp's own
+  terminal driver decodes, through omp's pi-tui `driver/session` module, which a compiled omp and
+  omp run by Bun from its package both serve. Where it cannot reach the driver, it still reads
+  `process.stdin`.
+- Contract change: `terminal-focus` goes out only while the provider reads the terminal's focus
+  reports. Where it can read none (an omp whose driver it cannot reach and that does not read
+  `process.stdin`), it publishes no focus at all, and `focus()` stays `undefined`. Treat that as
+  unknown, not as focused. Before, the first typed key published `focused: true`, which no later
+  report could take back.
+- `session-state` follows a move to another directory under the same id at once: `/move`, and since
+  omp 19.5.0 `omp mv` of a live session. omp tells only the session manager's location listeners
+  (19.4.3+), so `cwd` and `sessionFile` kept the old directory until the session id changed. The
+  status events re-read both as well, for omp without location listeners.
+
 ## 0.1.4
 
 - Terminal focus works again on omp 19.2+. omp's input decoder turns focus reports into events of

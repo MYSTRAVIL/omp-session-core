@@ -37,15 +37,25 @@ Out of scope for v1: tool activity, todos and subagent views. The apps want diff
    replace the session in a running process (`session_switch`, `session_clear`, `session_branch`).
 2. **Lifecycle:** busy or idle, and what the session waits on the user for (ask, approval, plan
    review).
-3. **Terminal:** focus reporting (writes DECSET 1004, reads `ESC[I` / `ESC[O` from stdin's `data`
-   events, strips them from omp's extension input on omp before 19.2, applies the first-key rule
-   while the state is unknown, waits 100 ms for a state to settle), and terminal identity (pid,
-   `WT_SESSION`, `TERM_PROGRAM`, `OMP_VSCODE_TERMINAL`). omp 19.2+ hands `ctx.ui.onTerminalInput`
-   keys and pastes only: its input decoder turns focus reports into events no extension gets. Every
-   omp reads the terminal through `process.stdin`'s `data` events, which reach the core's listener
-   too. The core listens there only while something already reads stdin, and asks for focus reports
-   only while it listens. On Linux and macOS omp 19.4.3+ points fd 1 at its log while its TUI owns
-   the terminal, so while fd 1 is not a terminal the core writes DECSET 1004 to `/dev/tty`.
+3. **Terminal:** focus reporting (writes DECSET 1004, reads the focus reports, strips them from
+   omp's extension input on omp before 19.2, applies the first-key rule while the state is unknown,
+   waits 100 ms for a state to settle), and terminal identity (pid, `WT_SESSION`, `TERM_PROGRAM`,
+   `OMP_VSCODE_TERMINAL`). omp 19.2+ hands `ctx.ui.onTerminalInput` keys and pastes only: its input
+   decoder turns focus reports into `focus` events of its own. The core reads them from one source:
+   - omp's terminal driver, which decodes whatever omp reads. The core reaches it through omp's
+     pi-tui `driver/session` module (`activeTerminalDriver().onInput`), imported under the
+     `omp-legacy-pi-bundled:` scheme a compiled omp serves, or resolved from omp's entry when Bun
+     runs omp from its package. The specifiers are built at run time, so an app's bundler never
+     bundles a pi-tui of its own. This is the only source on Windows since omp 19.4.6, which reads
+     the console on a native thread instead of `process.stdin`.
+   - Until the driver is found, or where it cannot be: `process.stdin`'s `data` events, which omp
+     before 19.4.6 and omp on Linux and macOS read the terminal through. The core listens there
+     only while something already reads stdin.
+
+   With no source, the focus stays unknown and the core neither publishes it nor asks for focus
+   reports: a typed key alone would claim a focus no report could take back. On Linux and macOS
+   omp 19.4.3+ points fd 1 at its log while its TUI owns the terminal, so while fd 1 is not a
+   terminal the core writes DECSET 1004 to `/dev/tty`.
 4. **Desk idle time:** milliseconds since the machine's last keyboard or mouse input (`bun:ffi`
    `GetLastInputInfo` on Windows, `null` elsewhere until a probe exists).
 
@@ -119,7 +129,8 @@ frozen, so one app cannot change what another reads.
 
 - `terminal-focus`, `v: 1`: `{ v, sessionId, focused, at }`. Unchanged from what the omp-remote bridge
   emits since omp-remote `220505d`; the wallpaper forwarder consumes it today. It goes out on each
-  settled change, and again under the new id when the session id changes.
+  settled change, and again under the new id when the session id changes. It goes out only while
+  the provider reads the terminal's focus reports (after 0.1.4): no `terminal-focus` means unknown.
 - `session-state`, `v: 1`: emitted on every change (`at` excluded from the comparison):
 
   ```ts
@@ -155,6 +166,7 @@ Versioning:
 | Start | `session_start`: identity from `ctx`; status from `ctx.isIdle()`; a plan review already open (`ctx.getPendingPlanReview()`) counts. |
 | Switch | `session_switch`, `session_branch`: new identity, waits dropped, input listener installed again (omp drops extension input listeners when it replaces the session). |
 | Silent move | The id is checked on `before_agent_start`, `message_start`, `turn_end`, every status event, and each persistence notice from `sessionManager.onPersistenceNotice` (omp 18.5+), which catches a move outside any turn. A new id whose header names the old one (`continuationOf ?? parentSession`) is a move: `movedFrom` is set and open waits stay. Any other new id drops the waits. |
+| Directory move | `/move`, and since omp 19.5.0 `omp mv` of a live session, keep the id and move the session's directory and file. omp 19.4.3+ tells only `sessionManager.onLocationChanged` listeners, which the core follows like persistence notices. Every id check point also re-reads `getCwd()` and `getSessionFile()`, for omp without location listeners. Open waits stay. |
 | Busy | `agent_start`, `turn_start`. |
 | Idle | `agent_end`, unless `willContinue` without `awaitingAsyncWork`. A background-job wait is idle: the session takes input. |
 | Ask | `tool_call` with `toolName === 'ask'` until its `tool_result`. |

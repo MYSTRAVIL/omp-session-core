@@ -24,11 +24,32 @@ export interface TerminalInputResult {
 }
 
 /**
+ * One input event as omp's terminal driver decodes it (pi-tui's `InputEvent`),
+ * read field by field: `focus` carries `focused`, `key` its bytes in `key.raw`.
+ */
+export interface DecodedInput {
+  readonly type: string;
+  readonly focused?: unknown;
+  readonly key?: { readonly raw?: unknown };
+}
+
+/**
+ * Takes the focus reports out of raw terminal input, so omp never reads them
+ * as keys. Returns `undefined` for input without one.
+ */
+export function stripFocusReports(data: string): TerminalInputResult | undefined {
+  if (!data.includes(FOCUS_IN) && !data.includes(FOCUS_OUT)) return undefined;
+  const rest = data.replaceAll(FOCUS_IN, "").replaceAll(FOCUS_OUT, "");
+  return rest.length === 0 ? { consume: true } : { data: rest };
+}
+
+/**
  * Follows whether the terminal has the keyboard focus, from the reports the
  * terminal writes into its input once {@link FOCUS_REPORTING_ON} is sent.
  * `focused` is `undefined` until the first report: Windows Terminal sends
  * none before the first change. Until then a typed key says the terminal has
- * the focus.
+ * the focus. Feed it only from a source that carries the reports, or a key
+ * would claim a focus that no later report could take back.
  */
 export class TerminalFocus {
   readonly #changed: (focused: boolean) => void;
@@ -45,28 +66,30 @@ export class TerminalFocus {
     return this.#focused;
   }
 
-  /**
-   * One chunk of raw terminal input. The focus reports are taken out of it,
-   * so omp never reads them as keys; input without one passes untouched.
-   */
-  input(data: string): TerminalInputResult | undefined {
+  /** One chunk of raw terminal input. */
+  input(data: string): void {
     const lastIn = data.lastIndexOf(FOCUS_IN);
     const lastOut = data.lastIndexOf(FOCUS_OUT);
-    if (lastIn < 0 && lastOut < 0) {
-      // A reply the terminal sends of its own accord starts with ESC; so do
-      // some keys, which are passed over.
-      if (this.#focused === undefined && !data.startsWith("\x1b")) this.#report(true);
-      return undefined;
-    }
-    this.#report(lastIn > lastOut);
-    const rest = data.replaceAll(FOCUS_IN, "").replaceAll(FOCUS_OUT, "");
-    return rest.length === 0 ? { consume: true } : { data: rest };
+    if (lastIn < 0 && lastOut < 0) this.#typed(data);
+    else this.#report(lastIn > lastOut);
+  }
+
+  /** One input event omp's terminal driver decoded. */
+  decoded(event: DecodedInput): void {
+    if (event.type === "focus" && typeof event.focused === "boolean") this.#report(event.focused);
+    else if (event.type === "key" && typeof event.key?.raw === "string") this.#typed(event.key.raw);
   }
 
   /** Drop a report still settling. */
   stop(): void {
     this.#cancelSettle?.();
     this.#cancelSettle = undefined;
+  }
+
+  #typed(data: string): void {
+    // A reply the terminal sends of its own accord starts with ESC; so do
+    // some keys, which are passed over.
+    if (this.#focused === undefined && !data.startsWith("\x1b")) this.#report(true);
   }
 
   #report(focused: boolean): void {

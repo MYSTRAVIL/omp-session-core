@@ -1,5 +1,5 @@
 import { agentOf, hasTerminal, isSubagent, terminalIdentity } from "./identity.js";
-import type { OmpContext, OmpEventBus } from "./omp.js";
+import type { OmpContext, OmpEventBus, OmpSessionManager } from "./omp.js";
 import {
   SESSION_STATE_CHANNEL,
   type SessionStateV1,
@@ -8,10 +8,10 @@ import {
   type TerminalFocusV1,
   type WaitingOn,
 } from "./protocol.js";
-import { onTerminalData, writeTerminal } from "./terminal.js";
-import { FOCUS_REPORTING_OFF, FOCUS_REPORTING_ON, TerminalFocus } from "./terminal-focus.js";
+import { hostTerminalDriver, onTerminalData, writeTerminal } from "./terminal.js";
+import { FOCUS_REPORTING_OFF, FOCUS_REPORTING_ON, stripFocusReports, TerminalFocus } from "./terminal-focus.js";
 
-/** The fields of a session state that only change when omp runs another session. */
+/** The fields of a session state that change only when omp runs another session or moves this one. */
 type Identity = Pick<
   SessionStateV1,
   "sessionId" | "sessionFile" | "cwd" | "agent" | "subagent" | "movedFrom" | "terminal"
@@ -61,10 +61,13 @@ export class Provider {
       // A timer callback must not throw into omp's process.
     }
   });
-  /** Stops omp's extension input listener and the raw `stdin` listener. */
+  /** Stops omp's extension input listener. */
   #unlisten: (() => void) | undefined;
-  #unlistenData: (() => void) | undefined;
-  /** True while this provider takes the session's terminal input and publishes its focus. */
+  /** Stops reading the focus reports: from omp's terminal driver, or from `stdin`. */
+  #unlistenSource: (() => void) | undefined;
+  /** Counts the times this provider stopped listening, so a driver found too late is not taken. */
+  #stops = 0;
+  /** True while this provider reads the terminal's focus reports and publishes its focus. */
   #listening = false;
   /** True while this provider has the terminal's focus reporting on. */
   #reporting = false;
@@ -176,22 +179,29 @@ export class Provider {
   }
 
   /**
-   * A write outside any turn (e.g. `/model` before the first prompt of a
-   * resumed session another omp holds) moves the session with no event; omp
-   * 18.5+ raises only a persistence notice. Followed once per session manager.
+   * Moves that raise no event. A write outside any turn (e.g. `/model` before
+   * the first prompt of a resumed session another omp holds) moves the session
+   * to a new id; omp 18.5+ raises only a persistence notice. `/move`, and since
+   * omp 19.5.0 `omp mv` of a live session, move it to another directory under
+   * the same id; omp 19.4.3+ tells only its location listeners. Followed once
+   * per session manager.
    */
   #watchMoves(ctx: OmpContext): void {
     const sessions = ctx.sessionManager;
-    if (typeof sessions.onPersistenceNotice !== "function" || this.#noticed.has(sessions)) return;
+    if (this.#noticed.has(sessions)) return;
     this.#noticed.add(sessions);
-    const unwatch = sessions.onPersistenceNotice(() => {
+    const follow = (): void => {
       try {
         this.#follow(ctx);
       } catch {
-        // The notice comes from omp's write path: never throw into it.
+        // Both come from omp's write and move paths: never throw into them.
       }
-    });
-    if (typeof unwatch === "function") this.#unwatchMoves.push(unwatch);
+    };
+    for (const watch of [sessions.onPersistenceNotice, sessions.onLocationChanged]) {
+      if (typeof watch !== "function") continue;
+      const unwatch: unknown = watch.call(sessions, follow);
+      if (typeof unwatch === "function") this.#unwatchMoves.push(unwatch as () => void);
+    }
   }
 
   #busy(ctx: OmpContext): void {
@@ -201,15 +211,19 @@ export class Provider {
   }
 
   /**
-   * Follows a session id that changed with no event. Since 18.4.9 omp leases a
+   * Follows a session that moved with no event. Since 18.4.9 omp leases a
    * session to the live process that writes it: a process that resumed a
    * session another live omp holds moves, at its first write, to a sibling
    * file with a new id whose header names the old id, in `continuationOf`
    * since 18.13.2 (a fork never sets it), before that only in `parentSession`.
+   * A move to another directory keeps the id.
    */
   #follow(ctx: OmpContext): void {
     const previous = this.#identity?.sessionId;
-    if (ctx.sessionManager.getSessionId() === previous) return;
+    if (ctx.sessionManager.getSessionId() === previous) {
+      if (this.#identity) this.#relocate(ctx.sessionManager, this.#identity);
+      return;
+    }
     const header = ctx.sessionManager.getHeader?.();
     const from = header?.continuationOf ?? header?.parentSession;
     const movedFrom = previous !== undefined && from === previous ? previous : undefined;
@@ -217,6 +231,16 @@ export class Provider {
     if (!movedFrom) this.#waits.clear();
     this.#publish();
     this.#republishFocus();
+  }
+
+  /** Takes the session's directory and file as omp reports them now. */
+  #relocate(sessions: OmpSessionManager, identity: Identity): void {
+    const cwd = sessions.getCwd?.() ?? identity.cwd;
+    const sessionFile = sessions.getSessionFile?.() || undefined;
+    if (cwd === identity.cwd && sessionFile === identity.sessionFile) return;
+    const { sessionFile: _, ...rest } = identity;
+    this.#identity = sessionFile ? { ...rest, cwd, sessionFile } : { ...rest, cwd };
+    this.#publish();
   }
 
   #open(key: string, kind: WaitingOn): void {
@@ -251,50 +275,78 @@ export class Provider {
   }
 
   /**
-   * Take the terminal's input and ask it for focus reports, when the session
-   * has the terminal: a UI in a TTY, and not a subagent, whose shutdown would
-   * otherwise turn the reports off under the main session.
+   * Read the terminal's focus reports and ask the terminal for them, when the
+   * session has the terminal: a UI in a TTY, and not a subagent, whose
+   * shutdown would otherwise turn the reports off under the main session.
+   * Without a source of reports the focus stays unknown: a typed key alone
+   * would claim a focus no report could take back.
    */
   #listen(ctx: OmpContext): void {
     this.#stopListening();
     const onTerminalInput = ctx.ui?.onTerminalInput;
     if (!this.#identity?.terminal || typeof onTerminalInput !== "function") return;
-    const input = (data: string) => {
+    // omp before 19.2 hands this listener raw input, focus reports included,
+    // and would read a report as keys. omp 19.2+ hands it keys and pastes only.
+    this.#unlisten = onTerminalInput.call(ctx.ui, (data: string) => {
       try {
-        return this.#focus.input(data);
+        return stripFocusReports(data);
       } catch {
         return undefined;
       }
-    };
-    // omp before 19.2 hands this listener raw input, focus reports included,
-    // and would read a report as keys, so the focus takes them out. omp 19.2+
-    // hands it keys and pastes only.
-    this.#unlisten = onTerminalInput.call(ctx.ui, input);
-    // Every omp reads the reports from stdin, where the core sees them too.
-    this.#unlistenData = onTerminalData(input);
-    this.#listening = true;
-    // With nothing reading stdin, no report could reach the core: the terminal's mode stays as it is.
-    if (this.#unlistenData) {
-      if (!exitHookInstalled) {
-        exitHookInstalled = true;
-        // Left on, the shell would get the reports as stray input.
-        process.once("exit", () => {
-          if (focusReportingUsed) writeTerminal(FOCUS_REPORTING_OFF);
+    });
+    // omp before 19.4.6, and omp on Linux and macOS, reads the terminal through stdin.
+    this.#readFrom(
+      onTerminalData((data) => {
+        this.#focus.input(data);
+      }),
+    );
+    // omp 19.4.6+ on Windows reads the console on a native thread: only its driver sees the reports.
+    const stops = this.#stops;
+    void hostTerminalDriver().then((driver) => {
+      if (!driver || stops !== this.#stops) return;
+      try {
+        // The driver decodes what omp reads, whatever reads it, so it replaces stdin as the source.
+        const unlisten = driver.onInput((event) => {
+          try {
+            this.#focus.decoded(event);
+          } catch {
+            // A throw here would reach omp's input dispatch.
+          }
         });
+        if (typeof unlisten === "function") this.#readFrom(unlisten as () => void);
+      } catch {
+        // The driver is omp's own: never throw into its promise chain.
       }
-      focusReportingUsed = true;
-      this.#reporting = true;
-      writeTerminal(FOCUS_REPORTING_ON);
+    });
+  }
+
+  /** Takes `unlisten`'s listener as the source of focus reports; `undefined` changes nothing. */
+  #readFrom(unlisten: (() => void) | undefined): void {
+    if (!unlisten) return;
+    this.#unlistenSource?.();
+    this.#unlistenSource = unlisten;
+    if (this.#listening) return;
+    this.#listening = true;
+    if (!exitHookInstalled) {
+      exitHookInstalled = true;
+      // Left on, the shell would get the reports as stray input.
+      process.once("exit", () => {
+        if (focusReportingUsed) writeTerminal(FOCUS_REPORTING_OFF);
+      });
     }
+    focusReportingUsed = true;
+    this.#reporting = true;
+    writeTerminal(FOCUS_REPORTING_ON);
     // The new session starts with the focus the terminal already has.
     this.#republishFocus();
   }
 
   #stopListening(): void {
+    this.#stops++;
     this.#unlisten?.();
     this.#unlisten = undefined;
-    this.#unlistenData?.();
-    this.#unlistenData = undefined;
+    this.#unlistenSource?.();
+    this.#unlistenSource = undefined;
     this.#listening = false;
   }
 
@@ -327,7 +379,8 @@ function readIdentity(ctx: OmpContext, movedFrom: string | undefined): Identity 
   const agent = agentOf(ctx);
   const identity: Identity = {
     sessionId: sessions.getSessionId(),
-    cwd: ctx.cwd ?? sessions.getCwd?.() ?? process.cwd(),
+    // Live: a `ctx` kept by a move listener holds the directory it was made in.
+    cwd: sessions.getCwd?.() ?? ctx.cwd ?? process.cwd(),
     subagent: isSubagent(ctx, agent),
   };
   const file = sessions.getSessionFile?.();

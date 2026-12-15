@@ -5,6 +5,7 @@ import type {
   OmpSessionHeader,
   OmpSessionManager,
 } from "../src/omp";
+import type { DecodedInput } from "../src/terminal-focus";
 import type { CapturedStdin } from "./stdin";
 
 type Handler = (event: unknown, ctx: OmpContext) => unknown;
@@ -42,9 +43,33 @@ export class FakeEventBus {
   }
 }
 
+/**
+ * omp's terminal driver (pi-tui 19.2+), which the core reaches through omp's pi-tui module: it
+ * decodes what omp reads into events, a focus report into a `focus` event.
+ */
+export class FakeDriver {
+  readonly listeners = new Set<(event: DecodedInput) => void>();
+
+  onInput = (listener: (event: DecodedInput) => void): (() => boolean) => {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  };
+
+  /** One raw chunk, decoded: each focus report in order, then the rest as one key. */
+  decode(data: string): void {
+    const events: DecodedInput[] = [];
+    for (const report of data.matchAll(/\x1b\[([IO])/g)) events.push({ type: "focus", focused: report[1] === "I" });
+    const rest = data.replaceAll("\x1b[I", "").replaceAll("\x1b[O", "");
+    if (rest.length > 0) events.push({ type: "key", key: { raw: rest } });
+    for (const event of events) for (const listener of [...this.listeners]) listener(event);
+  }
+}
+
 export interface TerminalInit {
-  /** The captured stdin each raw chunk reaches first, as every omp reads the terminal through it. */
+  /** The captured stdin each raw chunk reaches first, as omp before 19.4.6 reads the terminal through it. */
   stdin?: CapturedStdin;
+  /** omp's terminal driver, which decodes each raw chunk. */
+  driver?: FakeDriver;
   /**
    * omp 19.2+: its input decoder turns focus reports into events of its own, so extension input
    * listeners get keys and pastes only. Before 19.2 they get the raw input.
@@ -56,16 +81,19 @@ export interface TerminalInit {
 export class FakeTerminal {
   readonly listeners = new Set<InputListener>();
   readonly #stdin: CapturedStdin | undefined;
+  readonly #driver: FakeDriver | undefined;
   readonly #keysOnly: boolean;
 
-  constructor({ stdin, keysOnly = false }: TerminalInit = {}) {
+  constructor({ stdin, driver, keysOnly = false }: TerminalInit = {}) {
     this.#stdin = stdin;
+    this.#driver = driver;
     this.#keysOnly = keysOnly;
   }
 
   /** Raw input from the terminal; returns what reaches omp's editor, or `undefined` when nothing does. */
   type(data: string): string | undefined {
     this.#stdin?.send(data);
+    this.#driver?.decode(data);
     let current = this.#keysOnly ? data.replaceAll("\x1b[I", "").replaceAll("\x1b[O", "") : data;
     if (current.length === 0) return undefined;
     for (const listener of this.listeners) {
@@ -159,9 +187,16 @@ export class FakeSession {
         this.#noticeListeners.delete(cb);
       };
     },
+    onLocationChanged: (cb) => {
+      this.#locationListeners.add(cb);
+      return () => {
+        this.#locationListeners.delete(cb);
+      };
+    },
   };
   readonly #notices: unknown[] = [];
   readonly #noticeListeners = new Set<(notice: unknown) => void>();
+  readonly #locationListeners = new Set<() => void>();
 
   #guard(): void {
     if (this.broken) throw new Error("session disposed");
@@ -174,6 +209,13 @@ export class FakeSession {
     const notice = { reason: "held-elsewhere", sessionId: id };
     this.#notices.push(notice);
     for (const cb of this.#noticeListeners) cb(notice);
+  }
+
+  /** `/move`, or `omp mv` of the live session (omp 19.5.0+): same id, new directory and file; omp tells only its location listeners. */
+  moveDirectory(cwd: string): void {
+    this.cwd = cwd;
+    this.file = `${cwd}/.sessions/${this.id}.jsonl`;
+    for (const cb of this.#locationListeners) cb();
   }
 
   ctx(): OmpContext {

@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { TerminalFocus } from "../src/terminal-focus";
+import { stripFocusReports, TerminalFocus } from "../src/terminal-focus";
 import { ManualTimers } from "./manual-timers";
 
 function tracker() {
@@ -35,21 +35,35 @@ test("focus is unknown until the first report, and a repeat of the state is not 
 test("while the focus is unknown a typed key says the terminal has it; a reply from the terminal does not", () => {
   const { focus, timers, changes } = tracker();
   // Windows Terminal reports nothing until the first change.
-  expect(focus.input("\x1b[6;18t")).toBeUndefined();
+  focus.input("\x1b[6;18t");
   timers.fire();
   expect(changes).toEqual([]);
-  expect(focus.input("h")).toBeUndefined();
+  focus.input("h");
   timers.fire();
   expect(changes).toEqual([true]);
 });
 
 test("focus reports are taken out of the input; other input passes untouched", () => {
-  const { focus } = tracker();
-  expect(focus.input("\x1b[I")).toEqual({ consume: true });
-  expect(focus.input("a\x1b[Ob\x1b[Ic")).toEqual({ data: "abc" });
+  expect(stripFocusReports("\x1b[I")).toEqual({ consume: true });
+  expect(stripFocusReports("a\x1b[Ob\x1b[Ic")).toEqual({ data: "abc" });
   // An arrow key and plain text are not focus reports.
-  expect(focus.input("\x1b[A")).toBeUndefined();
-  expect(focus.input("hello")).toBeUndefined();
+  expect(stripFocusReports("\x1b[A")).toBeUndefined();
+  expect(stripFocusReports("hello")).toBeUndefined();
+});
+
+test("decoded input follows the same rules: focus events report, a typed key counts only while the focus is unknown", () => {
+  const { focus, timers, changes } = tracker();
+  focus.decoded({ type: "key", key: { raw: "\x1b[A" } });
+  focus.decoded({ type: "paste" });
+  timers.fire();
+  expect(changes).toEqual([]);
+  focus.decoded({ type: "key", key: { raw: "h" } });
+  timers.fire();
+  focus.decoded({ type: "focus", focused: false });
+  timers.fire();
+  focus.decoded({ type: "key", key: { raw: "h" } });
+  timers.fire();
+  expect(changes).toEqual([true, false]);
 });
 
 test("several reports in one chunk settle on the last", () => {

@@ -27,6 +27,12 @@ export interface OmpSessionManager {
    * Returns the unsubscribe.
    */
   onPersistenceNotice?(cb: (notice: unknown) => void): () => void;
+  /**
+   * omp 19.4.3+: the session's directory or file moved under the same id (`/move`, `omp mv` of a
+   * live session since 19.5.0). On the session manager at runtime, not in omp's extension types.
+   * Returns the unsubscribe.
+   */
+  onLocationChanged?(cb: () => void): () => void;
 }
 
 /** What omp's raw terminal input listener returns. */

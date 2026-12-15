@@ -34,6 +34,9 @@ Every copy passes omp's events on to the provider, so `state()` is current insid
 handlers, whichever extension loaded first. `onState` and `onFocus` call a new listener at once with
 the current state or focus, so an extension omp binds late misses nothing.
 
+The focus comes from the terminal's focus reports. Where the core can read none, `onFocus` never
+fires and `focus()` stays `undefined`: treat that as unknown, not as focused.
+
 `startSessionCore` never throws. On an omp without `pi.events` it returns a core that reports
 nothing.
 
